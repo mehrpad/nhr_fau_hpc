@@ -1,0 +1,20 @@
+# Datasets and results are large and/or machine-specific -- keep them out of git,
+# but preserve the empty folder structure via .gitkeep placeholders.
+/data/**
+!/data/**/
+!/data/**/.gitkeep
+/results/**
+!/results/**/
+!/results/**/.gitkeep
+
+# Local SSH config copy (never commit private keys or account names)
+/ssh/config
+*.pem
+id_ed25519*
+
+# Python / editor noise
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/

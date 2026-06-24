@@ -1,0 +1,41 @@
+# ============================================================================
+#  SSH configuration for NHR@FAU.
+#  Copy the entries below into your personal SSH config:
+#     Windows : C:\Users\<you>\.ssh\config
+#     Linux/Mac: ~/.ssh/config
+#  Replace <HPC_ACCOUNT> with your NHR@FAU HPC-portal login name.
+#
+#  First, create a key (a passphrase is MANDATORY at NHR@FAU):
+#     ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_nhr_fau
+#  then upload  ~/.ssh/id_ed25519_nhr_fau.pub  in the HPC portal.
+#
+#  All connections are routed through the gateway "csnhr" via ProxyJump.
+# ============================================================================
+
+# 1) Gateway + data-mover. ALL filesystems ($HOME, $HPCVAULT, $WORK) are
+#    mounted here, so this is the host used for scp/rsync data transfers.
+Host csnhr
+    HostName csnhr.nhr.fau.de
+    User <HPC_ACCOUNT>
+    IdentityFile ~/.ssh/id_ed25519_nhr_fau
+    IdentitiesOnly yes
+    PreferredAuthentications publickey
+    PasswordAuthentication no
+
+# 2) Alex GPU cluster frontend -- reached by jumping through the gateway.
+Host alex
+    HostName alex.nhr.fau.de
+    User <HPC_ACCOUNT>
+    IdentityFile ~/.ssh/id_ed25519_nhr_fau
+    IdentitiesOnly yes
+    PreferredAuthentications publickey
+    PasswordAuthentication no
+    ProxyJump csnhr
+
+# 3) (Optional) TinyGPU -- smaller/older GPU cluster, good for quick tests.
+Host tinygpu
+    HostName tinyx.nhr.fau.de
+    User <HPC_ACCOUNT>
+    IdentityFile ~/.ssh/id_ed25519_nhr_fau
+    IdentitiesOnly yes
+    ProxyJump csnhr
