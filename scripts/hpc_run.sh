@@ -19,6 +19,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck disable=SC1091
 source "$REPO_ROOT/config.env"
+SBATCH_CMD="${SBATCH_CMD:-sbatch}"; SQUEUE_CMD="${SQUEUE_CMD:-squeue}"; SACCT_CMD="${SACCT_CMD:-sacct}"
 
 MODEL="${1:-}"
 case "$MODEL" in
@@ -48,6 +49,19 @@ rsync -a --delete \
   --exclude '.git' --exclude 'data' --exclude 'results' \
   "$REPO_ROOT/" "$DATA_HOST:$REMOTE_ROOT/code/"
 
+# ---- phaseapt model code lives OUTSIDE this repo: sync it to code/phaseapt ----
+if [[ "$MODEL" == "phaseapt" && -n "${PHASEAPT_REPO:-}" ]]; then
+  PHASEAPT_SRC="$(cd "$REPO_ROOT/$PHASEAPT_REPO" 2>/dev/null && pwd || echo "$PHASEAPT_REPO")"
+  [[ -d "$PHASEAPT_SRC" ]] || { echo "ERROR: PHASEAPT_REPO '$PHASEAPT_SRC' not found."; exit 1; }
+  echo ">> Syncing phaseapt code ($PHASEAPT_SRC) -> code/phaseapt ..."
+  ssh "$LOGIN_HOST" "mkdir -p '$REMOTE_ROOT/code/phaseapt'"
+  rsync -a --delete \
+    --exclude '.git' --exclude 'data/' --exclude 'results/' --exclude 'tmp/' \
+    --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pt' --exclude '*.zip' \
+    --exclude 'clustering/external' \
+    "$PHASEAPT_SRC/" "$DATA_HOST:$REMOTE_ROOT/code/phaseapt/"
+fi
+
 # ---- copy dataset only if it is missing on the cluster ---------------------
 echo ">> Checking dataset for '$MODEL' on the cluster ..."
 COUNT="$(ssh "$LOGIN_HOST" "ls -A '$REMOTE_ROOT/data/$MODEL' 2>/dev/null | wc -l" | tr -d '[:space:]')"
@@ -65,22 +79,23 @@ CONSTRAINT_OPT=""
 [[ -n "${CONSTRAINT:-}" ]] && CONSTRAINT_OPT="--constraint=$CONSTRAINT"
 
 echo ">> Submitting SLURM job on $LOGIN_HOST ..."
-JOBID="$(ssh "$LOGIN_HOST" "cd '$REMOTE_ROOT/code' && sbatch --parsable \
+JOBID="$(ssh "$LOGIN_HOST" "cd '$REMOTE_ROOT/code' && $SBATCH_CMD --parsable \
   --job-name='$MODEL' --gres='$GRES' --time='$WALLTIME' $CONSTRAINT_OPT \
   jobs/train.slurm '$MODEL' '$REMOTE_ROOT'")"
+JOBID="${JOBID%%;*}"   # sbatch.tinygpu --parsable returns 'jobid;cluster'
 echo "   submitted job $JOBID"
 
 # ---- wait for completion ---------------------------------------------------
 echo ">> Waiting for job $JOBID (polling every 60s; Ctrl-C is safe, job keeps running) ..."
 while :; do
-  STATE="$(ssh "$LOGIN_HOST" "squeue -j $JOBID -h -o %T" 2>/dev/null || true)"
+  STATE="$(ssh "$LOGIN_HOST" "$SQUEUE_CMD -j $JOBID -h -o %T" 2>/dev/null || true)"
   [[ -z "$STATE" ]] && break
   printf '\r   state: %-12s (%s)' "$STATE" "$(date +%H:%M:%S)"
   sleep 60
 done
 printf '\n'
 
-FINAL="$(ssh "$LOGIN_HOST" "sacct -j $JOBID -n -o State -X" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+FINAL="$(ssh "$LOGIN_HOST" "$SACCT_CMD -j $JOBID -n -o State -X" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
 echo "   final state: ${FINAL:-UNKNOWN}"
 
 # ---- pull results + logs back ----------------------------------------------

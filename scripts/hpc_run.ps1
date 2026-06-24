@@ -46,6 +46,9 @@ $LocalRes  = ($cfg['LOCAL_RESULTS_DIR'] -replace '^\./', '')
 if (-not $Time)       { $Time = $cfg['WALLTIME'] }
 if (-not $Gres)       { $Gres = $cfg['GRES'] }
 if (-not $Constraint) { $Constraint = $cfg['CONSTRAINT'] }
+$SbatchCmd = if ($cfg['SBATCH_CMD']) { $cfg['SBATCH_CMD'] } else { 'sbatch' }
+$SqueueCmd = if ($cfg['SQUEUE_CMD']) { $cfg['SQUEUE_CMD'] } else { 'squeue' }
+$SacctCmd  = if ($cfg['SACCT_CMD'])  { $cfg['SACCT_CMD'] }  else { 'sacct' }
 
 Write-Host ">> Resolving `$WORK on $LoginHost ..."
 $RemoteWork = (ssh $LoginHost 'echo $WORK').Trim()
@@ -56,10 +59,41 @@ Write-Host ">> Creating remote directory layout ..."
 # NB: do NOT pre-create data/$Model so scp can create it cleanly on upload.
 ssh $LoginHost "mkdir -p '$RemoteRoot/code' '$RemoteRoot/data' '$RemoteRoot/results/$Model' '$RemoteRoot/logs'"
 
-Write-Host ">> Syncing code -> cluster (via $DataHost) ..."
+Write-Host ">> Staging code locally, then uploading in ONE scp connection ..."
+# NHR's csnhr throttles a burst of many separate scp connections, so we stage
+# everything into one local folder and push it in a SINGLE scp -r (one SSH session).
+$stage = Join-Path $env:TEMP "hpc_stage_code"
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force $stage | Out-Null
+
+# hpc_job repo (minus data / results / .git)
 Get-ChildItem -Path $RepoRoot -Force |
   Where-Object { $_.Name -notin @('data', 'results', '.git') } |
-  ForEach-Object { scp -r -q $_.FullName "${DataHost}:$RemoteRoot/code/" }
+  ForEach-Object { Copy-Item $_.FullName -Destination $stage -Recurse -Force }
+
+# phaseapt model code (skip the ~42 GB clustering/external + data/results)
+if ($Model -eq 'phaseapt' -and $cfg['PHASEAPT_REPO']) {
+  $PhaseaptSrc = (Resolve-Path (Join-Path $RepoRoot $cfg['PHASEAPT_REPO'])).Path
+  if (-not (Test-Path $PhaseaptSrc)) { throw "PHASEAPT_REPO '$PhaseaptSrc' not found." }
+  Write-Host "   including phaseapt code from $PhaseaptSrc (skipping clustering/external) ..."
+  $pdst = Join-Path $stage 'phaseapt'
+  New-Item -ItemType Directory -Force $pdst, (Join-Path $pdst 'clustering'), (Join-Path $pdst 'manuscript') | Out-Null
+  foreach ($it in @('clustering_runs', 'apt_core', 'apt_utils', 'pyproject.toml', 'requirements.txt', 'README.md')) {
+    $p = Join-Path $PhaseaptSrc $it
+    if (Test-Path $p) { Copy-Item $p -Destination $pdst -Recurse -Force }
+  }
+  foreach ($sub in @('__init__.py', 'backends', 'common', 'deep_fusion')) {  # clustering/ WITHOUT external/
+    $p = Join-Path $PhaseaptSrc "clustering\$sub"
+    if (Test-Path $p) { Copy-Item $p -Destination (Join-Path $pdst 'clustering') -Recurse -Force }
+  }
+  $paper = Join-Path $PhaseaptSrc 'manuscript\paper'   # needed for make_figures.py
+  if (Test-Path $paper) { Copy-Item $paper -Destination (Join-Path $pdst 'manuscript') -Recurse -Force }
+}
+
+# ONE scp -r of everything staged -> a single SSH connection
+$staged = (Get-ChildItem $stage -Force).FullName
+scp -r -q $staged "${DataHost}:$RemoteRoot/code/"
+Remove-Item $stage -Recurse -Force
 
 # ---- copy dataset only if it is missing on the cluster ---------------------
 Write-Host ">> Checking dataset for '$Model' on the cluster ..."
@@ -78,18 +112,29 @@ else {
 $constraintOpt = if ($Constraint) { "--constraint=$Constraint" } else { '' }
 
 Write-Host ">> Submitting SLURM job on $LoginHost ..."
-$JobId = (ssh $LoginHost "cd '$RemoteRoot/code' && sbatch --parsable --job-name='$Model' --gres='$Gres' --time='$Time' $constraintOpt jobs/train.slurm '$Model' '$RemoteRoot'").Trim()
+$JobId = (ssh $LoginHost "cd '$RemoteRoot/code' && $SbatchCmd --parsable --job-name='$Model' --gres='$Gres' --time='$Time' $constraintOpt jobs/train.slurm '$Model' '$RemoteRoot'").Trim()
+$JobId = ($JobId -split ';')[0]   # sbatch.tinygpu --parsable returns 'jobid;cluster'
 Write-Host "   submitted job $JobId"
 
 # ---- wait for completion ---------------------------------------------------
-Write-Host ">> Waiting for job $JobId (polling every 60s; closing this window is safe, the job keeps running) ..."
+Write-Host ">> Waiting for job $JobId (polling every 180s, fault-tolerant; csnhr throttles frequent SSH so this is intentionally slow). Closing this window is safe -- the job keeps running."
+$miss = 0
 while ($true) {
-  $state = (ssh $LoginHost "squeue -j $JobId -h -o %T").Trim()
-  if (-not $state) { break }
+  Start-Sleep -Seconds 180
+  $raw = ssh $LoginHost "$SqueueCmd -j $JobId -h -o %T" 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    $miss++
+    Write-Host ("   (poll #{0}: couldn't reach cluster, retry in 180s)" -f $miss)
+    if ($miss -ge 20) { Write-Warning "Lost contact with csnhr, but job $JobId keeps running on TinyGPU. Check later:  ssh tinygpu squeue.tinygpu -j $JobId"; break }
+    continue
+  }
+  $miss = 0
+  $state = ($raw | Out-String).Trim()
+  if (-not $state) { break }   # job no longer in the queue -> finished
   Write-Host ("   state: {0,-12} ({1})" -f $state, (Get-Date -Format HH:mm:ss))
-  Start-Sleep -Seconds 60
 }
-$final = ((ssh $LoginHost "sacct -j $JobId -n -o State -X") -split "`n" | Select-Object -First 1).Trim()
+$final = "UNKNOWN"
+try { $final = ((ssh $LoginHost "$SacctCmd -j $JobId -n -o State -X" 2>$null) -split "`n" | Select-Object -First 1).Trim() } catch {}
 Write-Host "   final state: $final"
 
 # ---- pull results + logs back ----------------------------------------------

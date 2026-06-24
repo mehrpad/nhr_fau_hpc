@@ -6,7 +6,7 @@
 #  command line by the driver and OVERRIDE the defaults below.
 # ============================================================================
 #SBATCH --job-name=hpc_train
-#SBATCH --gres=gpu:a40:1            # 1x A40 -> 16 CPU cores + ~60 GB RAM
+#SBATCH --gres=gpu:rtx3080:1        # TinyGPU RTX 3080 (driver's --gres overrides this)
 #SBATCH --time=24:00:00             # max walltime on Alex is 24:00:00
 #SBATCH --output=../logs/%x_%j.out  # %x = job name, %j = job id (cwd = code/)
 #SBATCH --error=../logs/%x_%j.err
@@ -56,7 +56,20 @@ case "$MODEL" in
     srun python -u diffsim_train.py  --data "$DATA" --out "$OUT"
     ;;
   phaseapt)
-    srun python -u phaseapt_train.py --data "$DATA" --out "$OUT"
+    # phaseapt model code is synced to $PROJ/code/phaseapt by the driver.
+    export PYTHONPATH="$PROJ/code/phaseapt:${PYTHONPATH:-}"
+    export APT_DATA_ROOT="$DATA"                       # dataset registry root (staged data)
+    export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-16}"
+    cd "$PROJ/code/phaseapt"
+    # $3 = manuscript run name (default sim_benchmark); $4 = extra flags passed
+    # through to the run (e.g. "--quick" for a 2+2-epoch smoke). The driver passes
+    # neither, so a plain driver run does the FULL sim_benchmark.
+    PA_RUN="${3:-sim_benchmark}"
+    PA_EXTRA="${4:-}"
+    # One entry: TRAIN (compute only: saves results + model) THEN VISUALIZE,
+    # everything under $OUT so the driver brings it home.
+    srun python -u -m clustering_runs.entrypoints.manuscript_run \
+         --data "$DATA" --out "$OUT" --run "$PA_RUN" $PA_EXTRA
     ;;
   *)
     echo "Unknown model: $MODEL" >&2; exit 1 ;;
