@@ -41,17 +41,17 @@ export NUM_WORKERS="$THREADS"        # PyTorch: DataLoader(num_workers=int(os.en
 
 # ---- paths -----------------------------------------------------------------
 DATA="$PROJ/data/$MODEL"
-# Name results by run so they're findable later: real runs -> results/<model>/runs/<name>/,
-# --quick smoke tests -> results/<model>/runs/_test/<name>_<jobid>/. diffsim / un-named
-# runs fall back to job_<id>.
-RUN_NAME="${3:-}"
+# Output layout:
+#   phaseapt -> results/phaseapt/<experiment>/<dataset>/  (manuscript_run writes the exact path).
+#     $3 = experiment key (e.g. 01_in_distribution_train), $4 = dataset (e.g. tapsim_1),
+#     $5 = extra flags passed through to the benchmark (e.g. --quick for a 2+2-epoch smoke test).
+#   diffsim / other -> results/<model>/job_<id>/.
 if [ "$MODEL" = "phaseapt" ]; then
-  : "${RUN_NAME:=sim_benchmark}"
-  if [ "${4:-}" = "--quick" ]; then
-    OUT="$PROJ/results/$MODEL/runs/_test/${RUN_NAME}_${SLURM_JOB_ID}"
-  else
-    OUT="$PROJ/results/$MODEL/runs/${RUN_NAME}"
-  fi
+  EXPERIMENT="${3:?phaseapt needs an experiment key as arg 3 (e.g. 01_in_distribution_train)}"
+  DATASET="${4:-}"
+  PA_EXTRA="${5:-}"
+  OUT_BASE="$PROJ/results/$MODEL"
+  if [ -n "$DATASET" ]; then OUT="$OUT_BASE/$EXPERIMENT/$DATASET"; else OUT="$OUT_BASE/$EXPERIMENT"; fi
 else
   OUT="$PROJ/results/$MODEL/job_${SLURM_JOB_ID}"
 fi
@@ -108,13 +108,12 @@ case "$MODEL" in
     export PYTHONPATH="$PROJ/code/phaseapt:${PYTHONPATH:-}"
     export APT_DATA_ROOT="$DATA"                       # dataset registry root (staged data)
     cd "$PROJ/code/phaseapt"
-    # RUN_NAME (=$3, default sim_benchmark) + $4 extra flags (e.g. --quick) were
-    # resolved above (and drive the output path). The run script lives in runs/
-    # (importable via PYTHONPATH=code/phaseapt).
-    # One entry: TRAIN (compute only: saves results + model) THEN VISUALIZE,
-    # everything under $OUT so the driver brings it home.
+    # Full default run -- everything inline: visual artifacts (3D HTML, rotation GIFs, confusion,
+    # mid-slice), two-class + three-class interface, multi-class chemistry head, model checkpoint,
+    # and _resume/ artifacts. One experiment/dataset per job -> results/phaseapt/<experiment>/<dataset>/.
     srun python -u -m runs.manuscript_run \
-         --data "$DATA" --out "$OUT" --run "$RUN_NAME" ${4:-}
+         --experiment "$EXPERIMENT" ${DATASET:+--dataset "$DATASET"} \
+         --data "$DATA" --out-base "$OUT_BASE" $PA_EXTRA
     ;;
   *)
     echo "Unknown model: $MODEL" >&2; exit 1 ;;

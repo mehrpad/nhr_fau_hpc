@@ -25,6 +25,9 @@ param(
   [string]$Time,
   [string]$Gres,
   [string]$Constraint,
+  [switch]$Quick,
+  [switch]$NoWait,
+  [switch]$SyncOnly,
   [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -133,13 +136,22 @@ foreach ($d in '.git', '__pycache__', '.pytest_cache', '.mypy_cache', '.ipynb_ch
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Clear remote code/ first so renamed/removed files don't linger (scp can't --delete).
-ssh $LoginHost "rm -rf '$RemoteRoot/code' && mkdir -p '$RemoteRoot/code'"
+# Upload into a fresh code.new/ and swap it in only AFTER the scp fully succeeds, so
+# an interrupted upload (e.g. csnhr connection throttling) can never leave code/ empty
+# -- the previous working copy stays in place until the new one has fully landed.
+ssh $LoginHost "rm -rf '$RemoteRoot/code.new' && mkdir -p '$RemoteRoot/code.new'"
 
 # ONE scp -r of everything staged -> a single SSH connection
 $staged = (Get-ChildItem $stage -Force).FullName
-scp -r -q $staged "${DataHost}:$RemoteRoot/code/"
+scp -r -q $staged "${DataHost}:$RemoteRoot/code.new/"
+if ($LASTEXITCODE -ne 0) {
+  ssh $LoginHost "rm -rf '$RemoteRoot/code.new'" 2>$null
+  throw "Code upload (scp) failed -- existing code/ left untouched. This is usually csnhr connection-throttling; wait ~20 min and retry (don't hammer it)."
+}
 Remove-Item $stage -Recurse -Force
+
+# atomic-ish swap: replace code/ only now that code.new/ is complete
+ssh $LoginHost "rm -rf '$RemoteRoot/code' && mv '$RemoteRoot/code.new' '$RemoteRoot/code'"
 
 # ---- dataset: upload only if the cluster copy differs (count + total bytes) -
 Write-Host ">> Reconciling dataset for '$Model' on the cluster ..."
@@ -169,13 +181,48 @@ else {
   throw "No local dataset at '$src' and none on the cluster."
 }
 
+if ($SyncOnly) {
+  Write-Host ">> -SyncOnly: code + dataset synced to $RemoteRoot; skipping submit."
+  Write-Host "   (Submit jobs via one ssh: jobs/train.slurm phaseapt <proj> <experiment> <dataset> [extra].)"
+  exit 0
+}
+
 # ---- submit ----------------------------------------------------------------
 $constraintOpt = if ($Constraint) { "--constraint=$Constraint" } else { '' }
 
-Write-Host ">> Submitting SLURM job on $LoginHost ..."
-$JobId = (ssh $LoginHost "cd '$RemoteRoot/code' && $SbatchCmd --parsable --job-name='$Model' --gres='$Gres' --cpus-per-task='$Cpus' --time='$Time' $constraintOpt jobs/train.slurm '$Model' '$RemoteRoot'").Trim()
+# phaseapt: forward the run name (+ optional --quick smoke flag) to train.slurm as
+# $3/$4 -- they pick the entrypoint args and the results/<model>/runs[/_test]/ path.
+# -Quick runs a fast end-to-end smoke test (few epochs, train+visualize) to validate
+# the freshly-synced code before committing a full 24h run; output -> runs/_test/.
+$runArgs = ''
+$JobName = $Model
+$JobTime = $Time
+if ($Model -eq 'phaseapt') {
+  $RunName = if ($cfg['RUN_NAME']) { $cfg['RUN_NAME'] } else { 'sim_benchmark' }
+  $runArgs = "'$RunName'"
+  if ($Quick) {
+    $runArgs += ' --quick'
+    $JobName  = "$Model-val"
+    if (-not $PSBoundParameters.ContainsKey('Time')) { $JobTime = '01:00:00' }  # smoke test: short walltime
+  }
+} elseif ($Quick) {
+  Write-Warning "-Quick only affects the phaseapt entrypoint; ignored for '$Model'."
+}
+
+$mode = if ($Quick) { 'QUICK smoke test' } else { 'full run' }
+Write-Host ">> Submitting SLURM job on $LoginHost ($mode) ..."
+$JobId = (ssh $LoginHost "cd '$RemoteRoot/code' && $SbatchCmd --parsable --job-name='$JobName' --gres='$Gres' --cpus-per-task='$Cpus' --time='$JobTime' $constraintOpt jobs/train.slurm '$Model' '$RemoteRoot' $runArgs").Trim()
 $JobId = ($JobId -split ';')[0]   # sbatch.tinygpu --parsable returns 'jobid;cluster'
 Write-Host "   submitted job $JobId"
+
+if ($NoWait) {
+  Write-Host ">> -NoWait set: job submitted, not blocking. Monitor + fetch with:"
+  Write-Host "     ssh $LoginHost '$SqueueCmd -j $JobId'"
+  Write-Host "     ssh $LoginHost '$SacctCmd -j $JobId -o JobID,JobName,State,Elapsed,ExitCode'"
+  Write-Host "   Results land under $RemoteRoot/results/$Model/ on the cluster"
+  Write-Host "   (re-run without -NoWait to wait for completion + auto-copy them back)."
+  exit 0
+}
 
 # ---- wait for completion ---------------------------------------------------
 Write-Host ">> Waiting for job $JobId (polling every 180s, fault-tolerant; csnhr throttles frequent SSH so this is intentionally slow). Closing this window is safe -- the job keeps running."
