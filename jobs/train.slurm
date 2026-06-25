@@ -1,13 +1,15 @@
 #!/bin/bash -l
 # ============================================================================
-#  Generic GPU training/simulation job for the Alex cluster (NHR@FAU).
-#  Submitted by the driver as:  sbatch train.slurm <diffsim|phaseapt>
-#  Resource flags (--gres/--time/--constraint) are passed on the sbatch
-#  command line by the driver and OVERRIDE the defaults below.
+#  Generic GPU job for the NHR@FAU GPU clusters (TinyGPU by default; Alex by
+#  switching config.env). Submitted by the driver as:
+#     sbatch train.slurm <diffsim|phaseapt> <project_root>
+#  Resource flags (--gres/--cpus-per-task/--time/--constraint) are passed on the
+#  sbatch command line by the driver and OVERRIDE the defaults below.
 # ============================================================================
 #SBATCH --job-name=hpc_train
 #SBATCH --gres=gpu:rtx3080:1        # TinyGPU RTX 3080 (driver's --gres overrides this)
-#SBATCH --time=24:00:00             # max walltime on Alex is 24:00:00
+#SBATCH --cpus-per-task=8           # data-loading threads (driver's --cpus-per-task overrides)
+#SBATCH --time=24:00:00             # wall-clock limit (TinyGPU & Alex cap at 24h)
 #SBATCH --output=../logs/%x_%j.out  # %x = job name, %j = job id (cwd = code/)
 #SBATCH --error=../logs/%x_%j.err
 #SBATCH --export=NONE               # start from a clean environment
@@ -29,14 +31,47 @@ conda activate hpc_train            # built once via scripts/build_env.sh
 # export http_proxy=http://proxy.nhr.fau.de:80
 # export https_proxy=http://proxy.nhr.fau.de:80
 
+# ---- CPU threads: match what SLURM actually allocated ----------------------
+# Without --cpus-per-task, SLURM_CPUS_PER_TASK is unset; fall back to the cores
+# SLURM gave us on this node, then to nproc. Avoids over/under-subscription.
+THREADS="${SLURM_CPUS_PER_TASK:-${SLURM_CPUS_ON_NODE:-$(nproc)}}"
+export OMP_NUM_THREADS="$THREADS"
+export MKL_NUM_THREADS="$THREADS"
+export NUM_WORKERS="$THREADS"        # PyTorch: DataLoader(num_workers=int(os.environ["NUM_WORKERS"]))
+
 # ---- paths -----------------------------------------------------------------
 DATA="$PROJ/data/$MODEL"
-OUT="$PROJ/results/$MODEL/job_${SLURM_JOB_ID}"
+# Name results by run so they're findable later: real runs -> results/<model>/runs/<name>/,
+# --quick smoke tests -> results/<model>/runs/_test/<name>_<jobid>/. diffsim / un-named
+# runs fall back to job_<id>.
+RUN_NAME="${3:-}"
+if [ "$MODEL" = "phaseapt" ]; then
+  : "${RUN_NAME:=sim_benchmark}"
+  if [ "${4:-}" = "--quick" ]; then
+    OUT="$PROJ/results/$MODEL/runs/_test/${RUN_NAME}_${SLURM_JOB_ID}"
+  else
+    OUT="$PROJ/results/$MODEL/runs/${RUN_NAME}"
+  fi
+else
+  OUT="$PROJ/results/$MODEL/job_${SLURM_JOB_ID}"
+fi
 mkdir -p "$OUT"
 
-# OPTIONAL: stage the dataset onto fast node-local NVMe ($TMPDIR) for
-# I/O-heavy training. $TMPDIR is wiped when the job ends.
-# cp -r "$DATA" "$TMPDIR/$MODEL" && DATA="$TMPDIR/$MODEL"
+# OPTIONAL (opt-in): stage the dataset onto fast node-local NVMe ($TMPDIR) for
+# I/O-heavy training. $TMPDIR is wiped when the job ends. Enable by uncommenting
+# the next line (or exporting STAGE_TO_TMPDIR=1 before submitting).
+# STAGE_TO_TMPDIR=1
+if [[ "${STAGE_TO_TMPDIR:-0}" == "1" && -d "$DATA" ]]; then
+  need_kb=$(du -sk "$DATA" | awk '{print $1}')
+  free_kb=$(df -Pk "$TMPDIR" | awk 'NR==2{print $4}')
+  if (( free_kb > need_kb * 11 / 10 )); then          # require ~10% headroom
+    echo " Staging dataset -> \$TMPDIR (${need_kb} KB) ..."
+    rsync -a --info=progress2 "$DATA/" "$TMPDIR/$MODEL/"
+    DATA="$TMPDIR/$MODEL"
+  else
+    echo " WARNING: not enough \$TMPDIR space (need ${need_kb} KB, free ${free_kb} KB) -- using $DATA"
+  fi
+fi
 
 echo "=============================================================="
 echo " Model      : $MODEL"
@@ -53,23 +88,33 @@ echo "=============================================================="
 # >>> REPLACE the python lines below with your real entry points. <<<
 case "$MODEL" in
   diffsim)
-    srun python -u diffsim_train.py  --data "$DATA" --out "$OUT"
+    # diffsim model code is synced to $PROJ/code/diffsim by the driver when
+    # DIFFSIM_REPO is set in config.env (mirrors the phaseapt setup). Fail loudly
+    # rather than calling a script that does not exist.
+    DIFFSIM_DIR="$PROJ/code/diffsim"
+    if [[ ! -d "$DIFFSIM_DIR" ]]; then
+      echo "ERROR: diffsim code not found at $DIFFSIM_DIR." >&2
+      echo "       Set DIFFSIM_REPO in config.env so the driver syncs it, then" >&2
+      echo "       edit the entrypoint below to match diffsim's real CLI." >&2
+      exit 1
+    fi
+    export PYTHONPATH="$DIFFSIM_DIR:${PYTHONPATH:-}"
+    cd "$DIFFSIM_DIR"
+    # >>> EDIT: replace with diffsim's real entrypoint <<<
+    srun python -u -m diffsim.train --data "$DATA" --out "$OUT"
     ;;
   phaseapt)
     # phaseapt model code is synced to $PROJ/code/phaseapt by the driver.
     export PYTHONPATH="$PROJ/code/phaseapt:${PYTHONPATH:-}"
     export APT_DATA_ROOT="$DATA"                       # dataset registry root (staged data)
-    export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-16}"
     cd "$PROJ/code/phaseapt"
-    # $3 = manuscript run name (default sim_benchmark); $4 = extra flags passed
-    # through to the run (e.g. "--quick" for a 2+2-epoch smoke). The driver passes
-    # neither, so a plain driver run does the FULL sim_benchmark.
-    PA_RUN="${3:-sim_benchmark}"
-    PA_EXTRA="${4:-}"
+    # RUN_NAME (=$3, default sim_benchmark) + $4 extra flags (e.g. --quick) were
+    # resolved above (and drive the output path). The run script lives in runs/
+    # (importable via PYTHONPATH=code/phaseapt).
     # One entry: TRAIN (compute only: saves results + model) THEN VISUALIZE,
     # everything under $OUT so the driver brings it home.
-    srun python -u -m clustering_runs.entrypoints.manuscript_run \
-         --data "$DATA" --out "$OUT" --run "$PA_RUN" $PA_EXTRA
+    srun python -u -m runs.manuscript_run \
+         --data "$DATA" --out "$OUT" --run "$RUN_NAME" ${4:-}
     ;;
   *)
     echo "Unknown model: $MODEL" >&2; exit 1 ;;

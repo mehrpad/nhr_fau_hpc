@@ -1,8 +1,10 @@
-# nhr_fau_hpc — Automatic job sending & data copy for NHR@FAU (Alex)
+# nhr_fau_hpc — Automatic job sending & data copy for NHR@FAU (TinyGPU / Alex)
 
 **This repository is for automatic job sending and data copy to the NHR@FAU GPU
-cluster (Alex)** — it logs in, copies your data over only if it is missing, runs
+clusters** — it logs in, copies your data over only if it is missing, runs
 single-GPU training, and brings the results back, all from a single command.
+It targets **TinyGPU by default** (the Tier3 default) and switches to **Alex**
+by editing one profile block in [`config.env`](config.env).
 
 This repo automates the full round-trip of running a GPU job on the **NHR@FAU**
 HPC system from your own PC:
@@ -29,9 +31,9 @@ NHR@FAU provides exactly the pieces needed:
 |------|-------------------|
 | Automated, password-free login | SSH **ED25519 key** + `~/.ssh/config` with **`ProxyJump csnhr`** |
 | A "data node" to copy files to | **`csnhr.nhr.fau.de`** — the dialog/data-mover where all filesystems are mounted |
-| GPU compute | **Alex** cluster (NVIDIA **A40** / **A100** GPUs) |
-| Job scheduling | **SLURM** (`sbatch`, `squeue`, `sacct`, `salloc`) |
-| "Copy only if missing" | a remote `ls` check in the driver before uploading |
+| GPU compute | **TinyGPU** (default; RTX 3080/2080Ti/V100/A100) or **Alex** (A40/A100) |
+| Job scheduling | **SLURM** (`sbatch`, `squeue`, `sacct`, `salloc`; `.tinygpu` wrappers on TinyGPU) |
+| "Copy only if needed" | driver reconciles via `rsync` / a file-count+bytes check before uploading |
 | Bring results home | `rsync` / `scp` back from `csnhr` |
 
 Run it with one line:
@@ -49,10 +51,25 @@ scripts/hpc_run.sh phaseapt
 
 ## The systems you will use
 
+### Choose your cluster — TinyGPU (default) or Alex
+
+[`config.env`](config.env) is the cluster **profile**. The shipped defaults
+target **TinyGPU** (available to all Tier3 users). To switch to **Alex** (needs
+an access grant), copy the `ALEX PROFILE` block in `config.env` over the active
+values. Everything else (drivers, job script) is cluster-agnostic.
+
+| | TinyGPU (default) | Alex |
+|---|---|---|
+| `LOGIN_HOST` | `tinygpu` | `alex` |
+| SLURM commands | `sbatch.tinygpu` / `squeue.tinygpu` / `sacct.tinygpu` | `sbatch` / `squeue` / `sacct` |
+| `GRES` | `gpu:rtx3080:1` (also rtx2080ti/v100/a100) | `gpu:a40:1` / `gpu:a100:1` (+`a100_80`) |
+| Cores per GPU | ~8 (node-dependent) | 16 |
+| Max walltime | 24:00:00 | 24:00:00 |
+
 ### GPU cluster: **Alex** (`alex.nhr.fau.de`)
 
-Alex is NHR@FAU's main GPU cluster (AMD Milan "Zen3" CPUs + NVIDIA GPUs).
-**This is where `diffsim` and `phaseapt` train.**
+Alex is NHR@FAU's larger GPU cluster (AMD Milan "Zen3" CPUs + NVIDIA GPUs).
+**Select the Alex profile to train `diffsim` and `phaseapt` here.**
 
 | Partition / request | GPU | GPU memory | CPU cores per GPU | Host RAM per GPU | Max walltime |
 |---|---|---|---|---|---|
@@ -71,9 +88,9 @@ Alex is NHR@FAU's main GPU cluster (AMD Milan "Zen3" CPUs + NVIDIA GPUs).
 - *Hardware counts/memory can change — check the live
   [Alex page](https://doc.nhr.fau.de/clusters/alex/) before a big campaign.*
 
-> **Alternative:** **TinyGPU** (`tinyx.nhr.fau.de`) is a smaller/older GPU cluster
-> reached the same way. It uses wrapper commands `sbatch.tinygpu` /
-> `salloc.tinygpu`. Handy for quick tests; Alex is the workhorse.
+> **TinyGPU** (`tinyx.nhr.fau.de`) is the **default** target here — a GPU cluster
+> reached the same way, using the wrapper commands `sbatch.tinygpu` /
+> `salloc.tinygpu`. Alex is the larger alternative once you have an access grant.
 
 ### Data / transfer node: **`csnhr.nhr.fau.de`**
 
@@ -123,29 +140,31 @@ fast `anvme` Lustre storage.
 ## How the automation works
 
 ```
-   YOUR PC                         csnhr (data node)            Alex compute node
+   YOUR PC                         csnhr (data node)            GPU compute node
    ───────                         ─────────────────            ─────────────────
    hpc_run.ps1/.sh
-      │  ssh alex  (via ProxyJump csnhr)
+      │  ssh <cluster>  (via ProxyJump csnhr)
       │ ─────────────────────────────────────────────►  resolve $WORK, mkdir dirs
       │
       │  rsync/scp code  ──────────►  $WORK/hpc_job/code/
       │
-      │  ssh: "ls data/<model>" ?
-      │     └─ missing → rsync/scp data ─► $WORK/hpc_job/data/<model>/
-      │     └─ present → skip (no re-upload)
+      │  reconcile data/<model>  (rsync, or file-count+bytes check)
+      │     └─ missing/changed → rsync/scp data ─► $WORK/hpc_job/data/<model>/
+      │     └─ already matches  → skip (no re-upload)
       │
-      │  ssh alex: sbatch train.slurm <model> ───────────►  GPU job runs
-      │  poll squeue every 60s …                            writes results/<model>/
+      │  ssh: sbatch train.slurm <model> ────────────────►  GPU job runs
+      │  poll squeue every 180s (fault-tolerant) …         writes results/<model>/
       │
       │  ◄──────── rsync/scp results back ── $WORK/hpc_job/results/<model>/
    results/<model>/ on your PC
 ```
 
-The **"copy only if missing"** logic is a single remote check: the driver runs
-`ls -A $WORK/hpc_job/data/<model>` over SSH; if it is empty/absent it uploads
-from your local `data/<model>/`, otherwise it skips straight to submitting the
-job. So the dataset travels once and is reused on every later run.
+The **"copy only if needed"** logic: the **Bash driver** runs `rsync`, which
+transfers only missing/changed files (and repairs partial uploads). The
+**PowerShell driver** compares the local vs. remote **file count and total
+bytes** and re-uploads only on a mismatch. Either way the dataset travels once
+and is reused on later runs. (Set `VERIFY_CHECKSUM=1` for the Bash driver to
+compare by content instead of size+mtime.)
 
 ---
 
@@ -163,7 +182,8 @@ nhr_fau_hpc/
 ├── scripts/
 │   ├── hpc_run.ps1        # Windows driver (native ssh/scp)
 │   ├── hpc_run.sh         # Linux/WSL/Git-Bash driver (rsync, resumable)
-│   └── build_env.sh       # one-time conda env builder (run inside a GPU job)
+│   ├── build_env.sh       # one-time conda env builder (run inside a GPU job)
+│   └── sync-exclude.txt   # files kept off the cluster (secrets, caches)
 ├── data/                  # your local datasets: data/diffsim/, data/phaseapt/
 └── results/               # results land here, per model
 ```
@@ -172,9 +192,10 @@ nhr_fau_hpc/
 
 ## One-time setup
 
-### 1. Get an account & access to Alex
-Register in the HPC portal and request **Alex** access
-(<https://hpc.fau.de/tier3-access-to-alex/>). Upload your SSH **public** key.
+### 1. Get an account
+Register in the HPC portal and upload your SSH **public** key. **TinyGPU** is
+available to all Tier3 users (the default here); **Alex** needs a separate
+access grant (<https://hpc.fau.de/tier3-access-to-alex/>).
 
 ### 2. Create an SSH key (passphrase is mandatory at NHR@FAU)
 ```bash
@@ -208,13 +229,14 @@ eval "$(ssh-agent -s)" && ssh-add ~/.ssh/id_ed25519_nhr_fau
 Sync the code up once and build the env **inside an interactive GPU job** so the
 CUDA build matches the hardware:
 ```bash
-# from the Alex frontend
-salloc --gres=gpu:a40:1 --time=1:00:00
+# TinyGPU (default). On Alex use:  salloc --gres=gpu:a40:1 --time=1:00:00
+salloc.tinygpu --gres=gpu:rtx3080:1 --time=1:00:00
 bash $WORK/hpc_job/code/scripts/build_env.sh   # creates the "hpc_train" env
 ```
 `build_env.sh` puts conda packages/envs on `$WORK` (keeps `$HOME` under its
-50 GB quota), installs PyTorch with CUDA, and verifies `torch.cuda.is_available()`.
-Add your `diffsim` / `phaseapt` dependencies to it (or a `requirements.txt`).
+50 GB quota), installs PyTorch with CUDA (set `CUDA_TAG` to match your driver),
+writes a `*.lock.txt` for reproducibility, and verifies `torch.cuda.is_available()`.
+It also installs the phaseapt PyG wheels; add `diffsim` deps as needed.
 
 > Compute nodes reach the internet **only via the proxy**
 > (`http_proxy=http://proxy.nhr.fau.de:80`). That is why packages are installed
@@ -240,27 +262,41 @@ scripts/hpc_run.sh phaseapt --time 12:00:00 --gres gpu:a100:1 --constraint a100_
 The driver syncs code, uploads the dataset *only if it is missing*, submits the
 job, waits, and pulls `results/<model>/` (plus SLURM logs) back to your PC.
 
-**Plugging in your models:** edit the two `srun python ...` lines in
-[`jobs/train.slurm`](jobs/train.slurm) to call your real entry points, e.g.
-`diffsim_train.py` and `phaseapt_train.py`. They receive `--data <dir>` and
-`--out <dir>`; write all checkpoints/outputs under `--out` so they come home.
+**Plugging in your models:** model code lives **outside** this repo and is synced
+on demand — set `PHASEAPT_REPO` / `DIFFSIM_REPO` in [`config.env`](config.env) to
+your local model repos. `phaseapt` is already wired to `runs.manuscript_run`; for
+`diffsim`, set `DIFFSIM_REPO` and edit the one marked entrypoint line in
+[`jobs/train.slurm`](jobs/train.slurm) (until then the job fails fast with
+instructions instead of silently). Models receive `--data <dir>` and `--out <dir>`;
+write everything under `--out` so it comes home.
+
+**Validate before submitting** with a dry run — checks SSH, scheduler, conda env,
+dataset, and model code, and submits nothing:
+```powershell
+.\scripts\hpc_run.ps1 -Model phaseapt -DryRun
+```
+```bash
+scripts/hpc_run.sh phaseapt --dry-run
+```
 
 ### Useful manual commands (on the cluster)
 ```bash
-squeue -u $USER                       # your queued/running jobs
-sacct -j <jobid> -o State,Elapsed     # how a job ended / how long it ran
-scancel <jobid>                       # cancel a job
-salloc --gres=gpu:a40:1 --time=1:00:00  # interactive GPU shell (debugging)
-shownicerquota.pl                     # check your filesystem quotas
+# On TinyGPU use the .tinygpu wrappers; on Alex use plain squeue/sacct/salloc.
+squeue.tinygpu -u $USER                 # your queued/running jobs
+sacct.tinygpu -j <jobid> -o State,Elapsed   # how a job ended / how long it ran
+scancel <jobid>                         # cancel a job
+salloc.tinygpu --gres=gpu:rtx3080:1 --time=1:00:00  # interactive GPU shell (debugging)
+shownicerquota.pl                       # check your filesystem quotas
 ```
 
 ---
 
 ## Important points, limits & pitfalls
 
-- **24 h max walltime on Alex.** For longer training, **checkpoint** and chain
-  jobs (resubmit, or `sbatch --dependency=afterok:<jobid>`). Don't design a run
-  that must complete in one >24 h shot.
+- **24 h max walltime** (both TinyGPU and Alex default partitions). For longer
+  training, **checkpoint** and chain jobs (resubmit, or
+  `sbatch --dependency=afterok:<jobid>`). Don't design a run that must finish in
+  one >24 h shot.
 - **Always set `--time` and `--gres`.** Default walltime is just 10 minutes.
 - **`$WORK` is not backed up.** Pull results to your PC (the driver does) and
   archive important ones to `$HPCVAULT`.
@@ -268,15 +304,16 @@ shownicerquota.pl                     # check your filesystem quotas
   (`build_env.sh` already configures this).
 - **No internet on compute nodes** except via `proxy.nhr.fau.de:80`. Install all
   dependencies beforehand in an interactive job.
-- **Never compute on login/dialog nodes** (`alex1`, `alex2`, `csnhr`). They are
-  shared frontends — use SLURM jobs.
+- **Never compute on login/dialog nodes** (`tinyx`, `alex1`/`alex2`, `csnhr`).
+  They are shared frontends — use SLURM jobs.
 - **SSH key passphrase is mandatory** — use `ssh-agent` for unattended runs;
   never store an unencrypted private key.
 - **Transfers go through `csnhr`.** Prefer `rsync` for large datasets (it
   resumes interrupted transfers). Do **not** use `-z` compression between
   NHR@FAU systems — it can slow transfers down.
-- **Match CPU threads to your allocation:** set `OMP_NUM_THREADS` /
-  PyTorch `num_workers` to the cores you got (16 per GPU on Alex).
+- **Match CPU threads to your allocation:** the driver passes `--cpus-per-task`
+  (config `CPUS_PER_TASK`) and the job exports `OMP_NUM_THREADS` / `NUM_WORKERS`
+  from what SLURM actually granted (≈8 on TinyGPU, 16 per GPU on Alex).
 - **Build the env on a GPU node** so the CUDA/driver versions line up with the
   compute hardware.
 

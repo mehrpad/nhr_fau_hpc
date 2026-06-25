@@ -9,7 +9,9 @@
 # ============================================================================
 set -euo pipefail
 
-ENV_NAME=hpc_train
+ENV_NAME="${ENV_NAME:-hpc_train}"
+CUDA_TAG="${CUDA_TAG:-cu124}"          # PyTorch/PyG CUDA build tag (e.g. cu121, cu124)
+PYTHON_VER="${PYTHON_VER:-3.11}"
 
 module add python
 
@@ -22,11 +24,16 @@ export http_proxy=http://proxy.nhr.fau.de:80
 export https_proxy=http://proxy.nhr.fau.de:80
 
 source "$(conda info --base)/etc/profile.d/conda.sh"
-conda create -y -n "$ENV_NAME" python=3.11 pip wheel || echo "env '$ENV_NAME' already exists -- reusing it"
+# Real "does the env exist?" check -- do NOT swallow conda-create failures.
+if conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
+  echo "Conda env '$ENV_NAME' already exists -- reusing it."
+else
+  conda create -y -n "$ENV_NAME" "python=$PYTHON_VER" pip wheel
+fi
 conda activate "$ENV_NAME"
 
-# --- PyTorch with CUDA. Pick the matching index-url from pytorch.org -------
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+# --- PyTorch with CUDA. CUDA_TAG selects the wheel build (see top of file). -
+pip install torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/${CUDA_TAG}"
 
 # --- phaseapt dependencies --------------------------------------------------
 # The PyTorch-Geometric companion libs (torch_scatter/cluster/sparse) MUST come
@@ -35,7 +42,7 @@ pip install torch torchvision torchaudio --index-url https://download.pytorch.or
 # requirements with the same index so any PyG reference resolves to a wheel.
 PHASEAPT_DIR="$WORK/hpc_job/code/phaseapt"
 TORCH_VER="$(python -c 'import torch; print(torch.__version__.split("+")[0])')"
-PYG_INDEX="https://data.pyg.org/whl/torch-${TORCH_VER}+cu124.html"
+PYG_INDEX="https://data.pyg.org/whl/torch-${TORCH_VER}+${CUDA_TAG}.html"
 pip install torch_geometric
 pip install torch_scatter torch_cluster torch_sparse -f "$PYG_INDEX"
 if [[ -f "$PHASEAPT_DIR/requirements.txt" ]]; then
@@ -45,6 +52,11 @@ fi
 # this setuptools version (corrupts stdlib imports). The job makes phaseapt
 # importable via PYTHONPATH=$PROJ/code/phaseapt instead (see jobs/train.slurm).
 
+# Write a reproducibility lock (exact versions) next to the env.
+LOCK="$WORK/software/conda/${ENV_NAME}.lock.txt"
+pip freeze > "$LOCK" || true
+
 echo "----------------------------------------------------------"
 python -c 'import torch; print("Torch:", torch.__version__, "| CUDA available:", torch.cuda.is_available())'
-echo "Environment '$ENV_NAME' is ready."
+echo "Environment '$ENV_NAME' is ready.  Lock file: $LOCK"
+echo "Recreate the exact versions later with:  pip install -r \"$LOCK\""

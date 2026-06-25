@@ -1,8 +1,8 @@
 <#
 ================================================================================
-  Drive a GPU training/simulation job on NHR@FAU Alex from Windows.
-  Uses only the native OpenSSH client (ssh + scp) that ships with Windows
-  10/11 -- no extra installs needed.
+  Drive a GPU training/simulation job on NHR@FAU (TinyGPU by default, Alex via
+  config.env) from Windows. Uses only the native OpenSSH client (ssh + scp)
+  that ships with Windows 10/11 -- no extra installs needed.
 
     1. sync your code to the cluster
     2. copy the dataset ONLY IF it is not already on the cluster
@@ -24,7 +24,8 @@ param(
   [string]$Model,
   [string]$Time,
   [string]$Gres,
-  [string]$Constraint
+  [string]$Constraint,
+  [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -49,11 +50,34 @@ if (-not $Constraint) { $Constraint = $cfg['CONSTRAINT'] }
 $SbatchCmd = if ($cfg['SBATCH_CMD']) { $cfg['SBATCH_CMD'] } else { 'sbatch' }
 $SqueueCmd = if ($cfg['SQUEUE_CMD']) { $cfg['SQUEUE_CMD'] } else { 'squeue' }
 $SacctCmd  = if ($cfg['SACCT_CMD'])  { $cfg['SACCT_CMD'] }  else { 'sacct' }
+$Cpus        = if ($cfg['CPUS_PER_TASK']) { $cfg['CPUS_PER_TASK'] } else { '8' }
+$EnvName     = if ($cfg['ENV_NAME'])      { $cfg['ENV_NAME'] }      else { 'hpc_train' }
+$DiffsimRepo = $cfg['DIFFSIM_REPO']
 
 Write-Host ">> Resolving `$WORK on $LoginHost ..."
 $RemoteWork = (ssh $LoginHost 'echo $WORK').Trim()
 $RemoteRoot = "$RemoteWork/$Sub"
 Write-Host "   remote project root: $RemoteRoot"
+
+if ($DryRun) {
+  Write-Host ">> DRY RUN -- preflight checks (no changes will be made):"
+  $ok = $true
+  ssh $LoginHost "command -v $SbatchCmd >/dev/null 2>&1"
+  if ($LASTEXITCODE -eq 0) { Write-Host "   [ok]   scheduler '$SbatchCmd' available" } else { Write-Host "   [FAIL] '$SbatchCmd' not found on $LoginHost"; $ok = $false }
+  ssh $LoginHost "[ -d '$RemoteWork/software/conda/envs/$EnvName' ]"
+  if ($LASTEXITCODE -eq 0) { Write-Host "   [ok]   conda env '$EnvName' present" } else { Write-Host "   [warn] conda env '$EnvName' missing -- run scripts/build_env.sh" }
+  $src = Join-Path $RepoRoot "$LocalData\$Model"
+  $rc  = [int]((ssh $LoginHost "find '$RemoteRoot/data/$Model' -type f 2>/dev/null | wc -l").Trim())
+  if (Test-Path $src) { Write-Host ("   [ok]   local dataset: {0} files (remote has {1})" -f (Get-ChildItem -Recurse -File $src).Count, $rc) }
+  elseif ($rc -gt 0) { Write-Host "   [ok]   no local dataset, remote has $rc files" }
+  else { Write-Host "   [FAIL] no dataset locally ($src) or on the cluster"; $ok = $false }
+  if ($Model -eq 'phaseapt') {
+    if ($cfg['PHASEAPT_REPO'] -and (Test-Path (Join-Path $RepoRoot $cfg['PHASEAPT_REPO']))) { Write-Host "   [ok]   phaseapt repo present" } else { Write-Host "   [FAIL] PHASEAPT_REPO not set/found"; $ok = $false }
+  } elseif ($Model -eq 'diffsim') {
+    if ($DiffsimRepo -and (Test-Path (Join-Path $RepoRoot $DiffsimRepo))) { Write-Host "   [ok]   diffsim repo present" } else { Write-Host "   [FAIL] DIFFSIM_REPO not set/found -- diffsim cannot run yet"; $ok = $false }
+  }
+  if ($ok) { Write-Host ">> Dry run: READY"; exit 0 } else { Write-Host ">> Dry run: NOT READY"; exit 1 }
+}
 
 Write-Host ">> Creating remote directory layout ..."
 # NB: do NOT pre-create data/$Model so scp can create it cleanly on upload.
@@ -78,7 +102,7 @@ if ($Model -eq 'phaseapt' -and $cfg['PHASEAPT_REPO']) {
   Write-Host "   including phaseapt code from $PhaseaptSrc (skipping clustering/external) ..."
   $pdst = Join-Path $stage 'phaseapt'
   New-Item -ItemType Directory -Force $pdst, (Join-Path $pdst 'clustering'), (Join-Path $pdst 'manuscript') | Out-Null
-  foreach ($it in @('clustering_runs', 'apt_core', 'apt_utils', 'pyproject.toml', 'requirements.txt', 'README.md')) {
+  foreach ($it in @('clustering_runs', 'runs', 'apt_core', 'apt_utils', 'pyproject.toml', 'requirements.txt', 'README.md')) {
     $p = Join-Path $PhaseaptSrc $it
     if (Test-Path $p) { Copy-Item $p -Destination $pdst -Recurse -Force }
   }
@@ -90,29 +114,66 @@ if ($Model -eq 'phaseapt' -and $cfg['PHASEAPT_REPO']) {
   if (Test-Path $paper) { Copy-Item $paper -Destination (Join-Path $pdst 'manuscript') -Recurse -Force }
 }
 
+# diffsim model code (optional, set DIFFSIM_REPO) -- mirror the phaseapt sync
+if ($Model -eq 'diffsim' -and $DiffsimRepo) {
+  $DiffsimSrc = (Resolve-Path (Join-Path $RepoRoot $DiffsimRepo) -ErrorAction SilentlyContinue).Path
+  if (-not $DiffsimSrc) { throw "DIFFSIM_REPO '$DiffsimRepo' not found." }
+  Write-Host "   including diffsim code from $DiffsimSrc ..."
+  $ddst = Join-Path $stage 'diffsim'
+  New-Item -ItemType Directory -Force $ddst | Out-Null
+  Copy-Item (Join-Path $DiffsimSrc '*') -Destination $ddst -Recurse -Force
+}
+
+# Prune secrets + caches from the staged copy (mirror scripts/sync-exclude.txt)
+Remove-Item (Join-Path $stage 'ssh\config') -Force -ErrorAction SilentlyContinue
+Get-ChildItem $stage -Recurse -Force -Include '*.pem', '*.key', 'id_ed25519*', 'id_rsa*', '*.pyc', '*.pyo', '*.log', '*.tmp', '.DS_Store', 'Thumbs.db' -ErrorAction SilentlyContinue |
+  Remove-Item -Force -ErrorAction SilentlyContinue
+foreach ($d in '.git', '__pycache__', '.pytest_cache', '.mypy_cache', '.ipynb_checkpoints', '.venv', 'venv') {
+  Get-ChildItem $stage -Recurse -Force -Directory -Filter $d -ErrorAction SilentlyContinue |
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Clear remote code/ first so renamed/removed files don't linger (scp can't --delete).
+ssh $LoginHost "rm -rf '$RemoteRoot/code' && mkdir -p '$RemoteRoot/code'"
+
 # ONE scp -r of everything staged -> a single SSH connection
 $staged = (Get-ChildItem $stage -Force).FullName
 scp -r -q $staged "${DataHost}:$RemoteRoot/code/"
 Remove-Item $stage -Recurse -Force
 
-# ---- copy dataset only if it is missing on the cluster ---------------------
-Write-Host ">> Checking dataset for '$Model' on the cluster ..."
-$count = [int]((ssh $LoginHost "ls -A '$RemoteRoot/data/$Model' 2>/dev/null | wc -l").Trim())
-if ($count -gt 0) {
-  Write-Host "   dataset present ($count entries) -> skipping upload."
+# ---- dataset: upload only if the cluster copy differs (count + total bytes) -
+Write-Host ">> Reconciling dataset for '$Model' on the cluster ..."
+$src = Join-Path $RepoRoot "$LocalData\$Model"
+# remote manifest "<file-count> <total-bytes>" (find prints '0 0' if absent)
+$rstat = (ssh $LoginHost "find '$RemoteRoot/data/$Model' -type f -printf '%s\n' 2>/dev/null | awk '{s+=`$1} END{print NR, s+0}'").Trim()
+if (-not $rstat) { $rstat = '0 0' }
+$rcnt, $rbytes = $rstat -split '\s+'
+$rcnt = [int64]$rcnt; $rbytes = [int64]$rbytes
+if (Test-Path $src) {
+  $lf = Get-ChildItem -Recurse -File $src
+  $lcnt = [int64]$lf.Count
+  $lbytes = [int64](($lf | Measure-Object Length -Sum).Sum)
+  if ($lcnt -eq $rcnt -and $lbytes -eq $rbytes -and $lcnt -gt 0) {
+    Write-Host "   dataset already matches (files=$lcnt, bytes=$lbytes) -> skipping upload."
+  }
+  else {
+    Write-Host "   dataset differs (local=$lcnt files/$lbytes B, remote=$rcnt files/$rbytes B) -> re-uploading ..."
+    ssh $LoginHost "rm -rf '$RemoteRoot/data/$Model'"
+    scp -r $src "${DataHost}:$RemoteRoot/data/"
+  }
+}
+elseif ($rcnt -gt 0) {
+  Write-Host "   no local dataset, but cluster already has $rcnt files -> using remote as-is."
 }
 else {
-  $src = Join-Path $RepoRoot "$LocalData\$Model"
-  if (-not (Test-Path $src)) { throw "Local dataset '$src' not found." }
-  Write-Host "   dataset missing -> uploading $src ..."
-  scp -r $src "${DataHost}:$RemoteRoot/data/"
+  throw "No local dataset at '$src' and none on the cluster."
 }
 
 # ---- submit ----------------------------------------------------------------
 $constraintOpt = if ($Constraint) { "--constraint=$Constraint" } else { '' }
 
 Write-Host ">> Submitting SLURM job on $LoginHost ..."
-$JobId = (ssh $LoginHost "cd '$RemoteRoot/code' && $SbatchCmd --parsable --job-name='$Model' --gres='$Gres' --time='$Time' $constraintOpt jobs/train.slurm '$Model' '$RemoteRoot'").Trim()
+$JobId = (ssh $LoginHost "cd '$RemoteRoot/code' && $SbatchCmd --parsable --job-name='$Model' --gres='$Gres' --cpus-per-task='$Cpus' --time='$Time' $constraintOpt jobs/train.slurm '$Model' '$RemoteRoot'").Trim()
 $JobId = ($JobId -split ';')[0]   # sbatch.tinygpu --parsable returns 'jobid;cluster'
 Write-Host "   submitted job $JobId"
 
@@ -125,7 +186,7 @@ while ($true) {
   if ($LASTEXITCODE -ne 0) {
     $miss++
     Write-Host ("   (poll #{0}: couldn't reach cluster, retry in 180s)" -f $miss)
-    if ($miss -ge 20) { Write-Warning "Lost contact with csnhr, but job $JobId keeps running on TinyGPU. Check later:  ssh tinygpu squeue.tinygpu -j $JobId"; break }
+    if ($miss -ge 20) { Write-Warning "Lost contact with the cluster, but job $JobId keeps running. Check later:  ssh $LoginHost $SqueueCmd -j $JobId"; break }
     continue
   }
   $miss = 0

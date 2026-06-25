@@ -1,0 +1,25 @@
+# rsync exclude patterns for the code sync (scripts/hpc_run.sh uses --exclude-from).
+# The PowerShell driver mirrors this list as a prune step after staging.
+# Keep secrets, large local-only dirs, and caches OFF the cluster.
+.git/
+data/
+results/
+ssh/config
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.log
