@@ -82,9 +82,10 @@ if ($DryRun) {
   if ($ok) { Write-Host ">> Dry run: READY"; exit 0 } else { Write-Host ">> Dry run: NOT READY"; exit 1 }
 }
 
-Write-Host ">> Creating remote directory layout ..."
-# NB: do NOT pre-create data/$Model so scp can create it cleanly on upload.
-ssh $LoginHost "mkdir -p '$RemoteRoot/code' '$RemoteRoot/data' '$RemoteRoot/results/$Model' '$RemoteRoot/logs'"
+# (csnhr throttles connection bursts, so the sync below uses as FEW SSH connections as
+#  possible: the dir layout is created together with code.new in one SSH, and the swap +
+#  dataset-manifest read are combined into another. Net: resolve + 1 mkdir-SSH + 1 scp +
+#  1 swap/reconcile-SSH = ~4 connections instead of ~6.)
 
 Write-Host ">> Staging code locally, then uploading in ONE scp connection ..."
 # NHR's csnhr throttles a burst of many separate scp connections, so we stage
@@ -139,7 +140,7 @@ foreach ($d in '.git', '__pycache__', '.pytest_cache', '.mypy_cache', '.ipynb_ch
 # Upload into a fresh code.new/ and swap it in only AFTER the scp fully succeeds, so
 # an interrupted upload (e.g. csnhr connection throttling) can never leave code/ empty
 # -- the previous working copy stays in place until the new one has fully landed.
-ssh $LoginHost "rm -rf '$RemoteRoot/code.new' && mkdir -p '$RemoteRoot/code.new'"
+ssh $LoginHost "mkdir -p '$RemoteRoot/code' '$RemoteRoot/data' '$RemoteRoot/results/$Model' '$RemoteRoot/logs'; rm -rf '$RemoteRoot/code.new'; mkdir -p '$RemoteRoot/code.new'"
 
 # ONE scp -r of everything staged -> a single SSH connection
 $staged = (Get-ChildItem $stage -Force).FullName
@@ -150,14 +151,12 @@ if ($LASTEXITCODE -ne 0) {
 }
 Remove-Item $stage -Recurse -Force
 
-# atomic-ish swap: replace code/ only now that code.new/ is complete
-ssh $LoginHost "rm -rf '$RemoteRoot/code' && mv '$RemoteRoot/code.new' '$RemoteRoot/code'"
-
-# ---- dataset: upload only if the cluster copy differs (count + total bytes) -
-Write-Host ">> Reconciling dataset for '$Model' on the cluster ..."
+# ---- swap in code/ + read the dataset manifest in ONE SSH (atomic-ish swap: replace
+# code/ only now code.new/ is complete; then the "<file-count> <total-bytes>" manifest
+# used to decide whether the dataset needs re-uploading -- find prints '0 0' if absent).
+Write-Host ">> Swapping in new code + reconciling dataset for '$Model' ..."
 $src = Join-Path $RepoRoot "$LocalData\$Model"
-# remote manifest "<file-count> <total-bytes>" (find prints '0 0' if absent)
-$rstat = (ssh $LoginHost "find '$RemoteRoot/data/$Model' -type f -printf '%s\n' 2>/dev/null | awk '{s+=`$1} END{print NR, s+0}'").Trim()
+$rstat = (ssh $LoginHost "rm -rf '$RemoteRoot/code' && mv '$RemoteRoot/code.new' '$RemoteRoot/code'; find '$RemoteRoot/data/$Model' -type f -printf '%s\n' 2>/dev/null | awk '{s+=`$1} END{print NR, s+0}'").Trim()
 if (-not $rstat) { $rstat = '0 0' }
 $rcnt, $rbytes = $rstat -split '\s+'
 $rcnt = [int64]$rcnt; $rbytes = [int64]$rbytes
